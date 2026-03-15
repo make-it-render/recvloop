@@ -1,5 +1,3 @@
-const std = @import("std");
-const ThreadSafeQueue = @import("queue.zig").ThreadSafeQueue;
 
 /// Comptime-generic event loop.
 ///
@@ -7,9 +5,10 @@ const ThreadSafeQueue = @import("queue.zig").ThreadSafeQueue;
 ///   .{ .window = &window_source, .gamepad = &gamepad_source }
 ///
 /// Each source must provide:
-///   - `pub const Event = ...;`
-///   - `pub fn poll(self: *S) ?Event` — blocks until next event, null = shutdown
-///   - Optionally: `pub fn stop(self: *S) void`
+///   - `pub fn receive(self: *S) !?Event` — blocks until next event, null = shutdown
+///
+/// The Event type is inferred from the return type of `receive`.
+///
 pub fn eventLoop(sources: anytype) EventLoop(@TypeOf(sources)) {
     return EventLoop(@TypeOf(sources)).init(sources);
 }
@@ -46,10 +45,17 @@ pub fn EventLoop(Sources: type) type {
                 for (source_fields, 0..) |field, i| {
                     const SourcePtr = field.type;
                     const Source = @typeInfo(SourcePtr).pointer.child;
+                    const ReturnType = @typeInfo(@TypeOf(Source.receive)).@"fn".return_type.?;
+                    const MaybeErrorUnion = @typeInfo(ReturnType);
+                    const Optional = if (MaybeErrorUnion == .error_union)
+                        MaybeErrorUnion.error_union.payload
+                    else
+                        ReturnType;
+                    const SourceEvent = @typeInfo(Optional).optional.child;
                     fields[i] = .{
                         .name = field.name,
-                        .type = Source.Event,
-                        .alignment = @alignOf(Source.Event),
+                        .type = SourceEvent,
+                        .alignment = @alignOf(SourceEvent),
                     };
                 }
                 break :blk &fields;
@@ -73,13 +79,17 @@ pub fn EventLoop(Sources: type) type {
             return .{ .sources = sources };
         }
 
-        /// Spawn one polling thread per source.
+        /// Spawn one thread per source.
         pub fn start(self: *Self) !void {
             inline for (source_fields, 0..) |field, i| {
-                self.threads[i] = try std.Thread.spawn(.{}, pollSource(field.name), .{
-                    self,
-                    @field(self.sources, field.name),
-                });
+                self.threads[i] = try std.Thread.spawn(
+                    .{},
+                    sourceThread(field.name),
+                    .{
+                        self,
+                        @field(self.sources, field.name),
+                    },
+                );
             }
         }
 
@@ -89,23 +99,17 @@ pub fn EventLoop(Sources: type) type {
             return self.queue.receive();
         }
 
-        /// Non-blocking pull. Returns null if no event is queued.
-        pub fn pull(self: *Self) ?Event {
+        /// Non-blocking poll. Returns null if no event is queued.
+        pub fn poll(self: *Self) ?Event {
             return self.queue.pull();
         }
 
-        /// Signal all sources to stop (if they support it).
+        /// Signal all sources to stop.
         pub fn stop(self: *Self) void {
-            inline for (source_fields) |field| {
-                const source = @field(self.sources, field.name);
-                const Source = @typeInfo(@TypeOf(source)).pointer.child;
-                if (@hasDecl(Source, "stop")) {
-                    source.stop();
-                }
-            }
+            self.queue.close();
         }
 
-        /// Join all threads and close the queue. Call after stop().
+        /// Join all threads and close the queue.
         pub fn deinit(self: *Self) void {
             self.queue.close();
             for (&self.threads) |*maybe_thread| {
@@ -116,10 +120,10 @@ pub fn EventLoop(Sources: type) type {
             }
         }
 
-        fn pollSource(comptime field_name: []const u8) fn (*Self, anytype) void {
+        fn sourceThread(comptime field_name: []const u8) fn (*Self, anytype) void {
             return struct {
                 fn run(self: *Self, source: anytype) void {
-                    while (source.poll()) |event| {
+                    while (source.receive() catch null) |event| {
                         self.queue.push(@unionInit(Event, field_name, event));
                     }
                     // Last source done → close queue to unblock receive
@@ -135,13 +139,13 @@ pub fn EventLoop(Sources: type) type {
 test "comptime union generation" {
     const SourceA = struct {
         pub const Event = enum { ping };
-        pub fn poll(_: *@This()) ?Event {
+        pub fn receive(_: *@This()) !?Event {
             return null;
         }
     };
     const SourceB = struct {
         pub const Event = struct { value: u32 };
-        pub fn poll(_: *@This()) ?Event {
+        pub fn receive(_: *@This()) !?Event {
             return null;
         }
     };
@@ -162,7 +166,7 @@ test "single source lifecycle" {
 
         pub const Event = u32;
 
-        pub fn poll(self: *@This()) ?Event {
+        pub fn receive(self: *@This()) !?Event {
             self.mutex.lock();
             defer self.mutex.unlock();
 
@@ -194,7 +198,7 @@ test "multiple sources" {
 
         pub const Event = u8;
 
-        pub fn poll(self: *@This()) ?Event {
+        pub fn receive(self: *@This()) !?Event {
             self.mutex.lock();
             defer self.mutex.unlock();
 
@@ -210,7 +214,7 @@ test "multiple sources" {
 
         pub const Event = u16;
 
-        pub fn poll(self: *@This()) ?Event {
+        pub fn receive(self: *@This()) !?Event {
             self.mutex.lock();
             defer self.mutex.unlock();
 
@@ -250,39 +254,5 @@ test "multiple sources" {
     ev_loop.deinit();
 }
 
-test "stop signals sources" {
-    const StoppableSource = struct {
-        running: bool = true,
-        mutex: std.Thread.Mutex = .{},
-
-        pub const Event = void;
-
-        pub fn poll(self: *@This()) ?Event {
-            while (true) {
-                self.mutex.lock();
-                const r = self.running;
-                self.mutex.unlock();
-                if (!r) return null;
-                std.Thread.sleep(1 * std.time.ns_per_ms);
-            }
-        }
-
-        pub fn stop(self: *@This()) void {
-            self.mutex.lock();
-            defer self.mutex.unlock();
-            self.running = false;
-        }
-    };
-
-    var src = StoppableSource{};
-    var ev_loop = EventLoop(@TypeOf(.{ .s = &src })).init(.{ .s = &src });
-    try ev_loop.start();
-
-    ev_loop.stop();
-
-    // receive should return null once the source shuts down
-    const result = ev_loop.receive();
-    try std.testing.expect(result == null);
-
-    ev_loop.deinit();
-}
+const std = @import("std");
+const ThreadSafeQueue = @import("queue.zig").ThreadSafeQueue;
