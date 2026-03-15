@@ -1,28 +1,51 @@
 const std = @import("std");
 const log = std.log.scoped(.queue);
 
-/// Thread-safe fixed-size queue.
+/// Thread-safe growable ring buffer.
 /// Uses Mutex + Condition for blocking receive.
+/// Capacity is always a power of two, doubles when full.
 pub fn ThreadSafeQueue(Type: type) type {
     return struct {
-        data: [256]?Type = [_]?Type{null} ** 256,
-        head: u8 = 0,
-        tail: u8 = 0,
+        data: []?Type,
+        head: usize = 0,
+        len: usize = 0,
+        capacity: usize,
+        allocator: std.mem.Allocator,
         mutex: std.Thread.Mutex = .{},
         cond: std.Thread.Condition = .{},
         closed: bool = false,
 
         const Self = @This();
+        const initial_capacity = 256;
+
+        pub fn init(allocator: std.mem.Allocator) !Self {
+            const data = try allocator.alloc(?Type, initial_capacity);
+            @memset(data, null);
+            return .{
+                .data = data,
+                .capacity = initial_capacity,
+                .allocator = allocator,
+            };
+        }
+
+        pub fn deinit(self: *Self) void {
+            self.allocator.free(self.data);
+        }
 
         pub fn push(self: *Self, item: Type) void {
             self.mutex.lock();
             defer self.mutex.unlock();
 
-            if (self.tail +% 1 == self.head) {
-                log.warn("Event queue full, dropping oldest event", .{});
+            if (self.len == self.capacity) {
+                self.grow() catch {
+                    log.warn("Event queue full and grow failed, dropping oldest event", .{});
+                    self.head = (self.head + 1) & (self.capacity - 1);
+                    self.len -= 1;
+                };
             }
-            self.data[self.tail] = item;
-            self.tail = self.tail +% 1;
+            const tail = (self.head + self.len) & (self.capacity - 1);
+            self.data[tail] = item;
+            self.len += 1;
 
             self.cond.signal();
         }
@@ -33,6 +56,22 @@ pub fn ThreadSafeQueue(Type: type) type {
             defer self.mutex.unlock();
 
             return self.pullUnlocked();
+        }
+
+        /// Pull up to `buf.len` items in one lock acquisition.
+        /// Returns the number of items written to `buf`.
+        pub fn pullBatch(self: *Self, buf: []Type) usize {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+
+            var count: usize = 0;
+            while (count < buf.len) {
+                if (self.pullUnlocked()) |item| {
+                    buf[count] = item;
+                    count += 1;
+                } else break;
+            }
+            return count;
         }
 
         /// Blocking receive. Waits until an item is available or the queue is closed.
@@ -60,25 +99,42 @@ pub fn ThreadSafeQueue(Type: type) type {
         }
 
         fn pullUnlocked(self: *Self) ?Type {
-            if (self.data[self.head]) |item| {
-                self.data[self.head] = null;
-                self.head = self.head +% 1;
-                return item;
+            if (self.len == 0) return null;
+            const item = self.data[self.head].?;
+            self.data[self.head] = null;
+            self.head = (self.head + 1) & (self.capacity - 1);
+            self.len -= 1;
+            return item;
+        }
+
+        fn grow(self: *Self) !void {
+            const new_cap = self.capacity * 2;
+            const new_data = try self.allocator.alloc(?Type, new_cap);
+            @memset(new_data, null);
+
+            for (0..self.len) |i| {
+                new_data[i] = self.data[(self.head + i) & (self.capacity - 1)];
             }
-            return null;
+
+            self.allocator.free(self.data);
+            self.data = new_data;
+            self.head = 0;
+            self.capacity = new_cap;
         }
     };
 }
 
 test "basic push/pull" {
-    var q: ThreadSafeQueue(u8) = .{};
+    var q = try ThreadSafeQueue(u8).init(std.testing.allocator);
+    defer q.deinit();
     q.push(42);
     try std.testing.expectEqual(@as(u8, 42), q.pull().?);
     try std.testing.expect(q.pull() == null);
 }
 
 test "blocking receive" {
-    var q: ThreadSafeQueue(u8) = .{};
+    var q = try ThreadSafeQueue(u8).init(std.testing.allocator);
+    defer q.deinit();
 
     const t = try std.Thread.spawn(.{}, struct {
         fn run(queue: *ThreadSafeQueue(u8)) void {
@@ -93,7 +149,8 @@ test "blocking receive" {
 }
 
 test "close unblocks receive" {
-    var q: ThreadSafeQueue(u8) = .{};
+    var q = try ThreadSafeQueue(u8).init(std.testing.allocator);
+    defer q.deinit();
 
     const t = try std.Thread.spawn(.{}, struct {
         fn run(queue: *ThreadSafeQueue(u8)) void {
@@ -107,12 +164,49 @@ test "close unblocks receive" {
     t.join();
 }
 
-test "wraparound" {
-    var q: ThreadSafeQueue(u8) = .{};
-    for (0..256) |i| {
+test "grows beyond initial capacity" {
+    var q = try ThreadSafeQueue(u8).init(std.testing.allocator);
+    defer q.deinit();
+    for (0..512) |i| {
         q.push(@truncate(i));
     }
-    for (0..256) |i| {
-        try std.testing.expectEqual(@as(u8, @truncate(i)), q.receive().?);
+    for (0..512) |i| {
+        try std.testing.expectEqual(@as(u8, @truncate(i)), q.pull().?);
     }
+    try std.testing.expect(q.pull() == null);
+}
+
+test "pullBatch" {
+    var q = try ThreadSafeQueue(u8).init(std.testing.allocator);
+    defer q.deinit();
+    for (0..10) |i| {
+        q.push(@truncate(i));
+    }
+    var buf: [32]u8 = undefined;
+    const n = q.pullBatch(&buf);
+    try std.testing.expectEqual(@as(usize, 10), n);
+    for (0..10) |i| {
+        try std.testing.expectEqual(@as(u8, @truncate(i)), buf[i]);
+    }
+    try std.testing.expect(q.pull() == null);
+}
+
+test "wraparound with grow" {
+    var q = try ThreadSafeQueue(u8).init(std.testing.allocator);
+    defer q.deinit();
+    // Fill half, drain half, then overfill to trigger grow with wrapped head.
+    for (0..128) |i| {
+        q.push(@truncate(i));
+    }
+    for (0..128) |_| {
+        _ = q.pull();
+    }
+    // Now head is at 128. Push 300 items to force a grow while wrapped.
+    for (0..300) |i| {
+        q.push(@truncate(i));
+    }
+    for (0..300) |i| {
+        try std.testing.expectEqual(@as(u8, @truncate(i)), q.pull().?);
+    }
+    try std.testing.expect(q.pull() == null);
 }

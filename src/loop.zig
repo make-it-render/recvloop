@@ -9,8 +9,8 @@
 ///
 /// The Event type is inferred from the return type of `receive`.
 ///
-pub fn eventLoop(sources: anytype) EventLoop(@TypeOf(sources)) {
-    return EventLoop(@TypeOf(sources)).init(sources);
+pub fn eventLoop(allocator: std.mem.Allocator, sources: anytype) !EventLoop(@TypeOf(sources)) {
+    return EventLoop(@TypeOf(sources)).init(allocator, sources);
 }
 
 pub fn EventLoop(Sources: type) type {
@@ -66,7 +66,7 @@ pub fn EventLoop(Sources: type) type {
 
     return struct {
         sources: Sources,
-        queue: ThreadSafeQueue(Event) = .{},
+        queue: ThreadSafeQueue(Event),
         threads: [source_fields.len]?std.Thread = [_]?std.Thread{null} ** source_fields.len,
         active_sources: std.atomic.Value(u32) = std.atomic.Value(u32).init(source_fields.len),
 
@@ -75,8 +75,11 @@ pub fn EventLoop(Sources: type) type {
         /// The generated tagged union of all source events.
         pub const EventType = Event;
 
-        pub fn init(sources: Sources) Self {
-            return .{ .sources = sources };
+        pub fn init(allocator: std.mem.Allocator, sources: Sources) !Self {
+            return .{
+                .sources = sources,
+                .queue = try ThreadSafeQueue(Event).init(allocator),
+            };
         }
 
         /// Spawn one thread per source.
@@ -104,6 +107,13 @@ pub fn EventLoop(Sources: type) type {
             return self.queue.pull();
         }
 
+        /// Pull up to `buf.len` events in one lock acquisition.
+        /// Returns the filled slice.
+        pub fn pollBatch(self: *Self, buf: []Event) []Event {
+            const n = self.queue.pullBatch(buf);
+            return buf[0..n];
+        }
+
         /// Signal all sources to stop.
         pub fn stop(self: *Self) void {
             self.queue.close();
@@ -118,6 +128,7 @@ pub fn EventLoop(Sources: type) type {
                     maybe_thread.* = null;
                 }
             }
+            self.queue.deinit();
         }
 
         fn sourceThread(comptime field_name: []const u8) fn (*Self, anytype) void {
@@ -153,7 +164,8 @@ test "comptime union generation" {
     var a = SourceA{};
     var b = SourceB{};
 
-    const Loop = EventLoop(@TypeOf(.{ .a = &a, .b = &b }));
+    const Sources = @TypeOf(.{ .a = &a, .b = &b });
+    const Loop = EventLoop(Sources);
 
     const info = @typeInfo(Loop.EventType);
     try std.testing.expectEqual(2, info.@"union".fields.len);
@@ -177,7 +189,8 @@ test "single source lifecycle" {
     };
 
     var src = CountSource{};
-    var ev_loop = EventLoop(@TypeOf(.{ .counter = &src })).init(.{ .counter = &src });
+    var ev_loop = try EventLoop(@TypeOf(.{ .counter = &src })).init(std.testing.allocator, .{ .counter = &src });
+    defer ev_loop.deinit();
     try ev_loop.start();
 
     var count: u32 = 0;
@@ -188,7 +201,6 @@ test "single source lifecycle" {
     }
 
     try std.testing.expectEqual(3, count);
-    ev_loop.deinit();
 }
 
 test "multiple sources" {
@@ -227,10 +239,11 @@ test "multiple sources" {
     var a = AlphaSource{};
     var b = BetaSource{};
 
-    var ev_loop = EventLoop(@TypeOf(.{ .alpha = &a, .beta = &b })).init(.{
+    var ev_loop = try EventLoop(@TypeOf(.{ .alpha = &a, .beta = &b })).init(std.testing.allocator, .{
         .alpha = &a,
         .beta = &b,
     });
+    defer ev_loop.deinit();
     try ev_loop.start();
 
     var got_alpha = false;
@@ -251,7 +264,6 @@ test "multiple sources" {
 
     try std.testing.expect(got_alpha);
     try std.testing.expect(got_beta);
-    ev_loop.deinit();
 }
 
 const std = @import("std");
