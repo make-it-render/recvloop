@@ -1,7 +1,8 @@
 # mir-loop
 
-Generic, comptime-based event loop for Zig. Multiplexes events from multiple
-sources into a single stream using one thread per source.
+Generic, comptime-based event loop for Zig.
+
+Multiplexes events from multiple sources into a single stream using one thread per source.
 
 ## Features
 

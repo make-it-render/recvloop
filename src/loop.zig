@@ -1,4 +1,3 @@
-
 /// Comptime-generic event loop.
 ///
 /// `Sources` is the type of a struct whose fields are pointers to sources:
@@ -69,6 +68,7 @@ pub fn EventLoop(Sources: type) type {
         queue: ThreadSafeQueue(Event),
         threads: [source_fields.len]?std.Thread = [_]?std.Thread{null} ** source_fields.len,
         active_sources: std.atomic.Value(u32) = std.atomic.Value(u32).init(source_fields.len),
+        batch_buf: [256]Event = undefined,
 
         const Self = @This();
 
@@ -96,22 +96,12 @@ pub fn EventLoop(Sources: type) type {
             }
         }
 
-        /// Block until the next event from any source.
+        /// Block until at least one event is available, then drain all queued events.
         /// Returns null when all sources have shut down and the queue is drained.
-        pub fn receive(self: *Self) ?Event {
-            return self.queue.receive();
-        }
-
-        /// Non-blocking poll. Returns null if no event is queued.
-        pub fn poll(self: *Self) ?Event {
-            return self.queue.pull();
-        }
-
-        /// Pull up to `buf.len` events in one lock acquisition.
-        /// Returns the filled slice.
-        pub fn pollBatch(self: *Self, buf: []Event) []Event {
-            const n = self.queue.pullBatch(buf);
-            return buf[0..n];
+        pub fn receive(self: *Self) ?[]Event {
+            self.batch_buf[0] = self.queue.receive() orelse return null;
+            const rest = self.queue.pullBatch(self.batch_buf[1..]);
+            return self.batch_buf[0 .. 1 + rest];
         }
 
         /// Signal all sources to stop.
@@ -194,9 +184,11 @@ test "single source lifecycle" {
     try ev_loop.start();
 
     var count: u32 = 0;
-    while (ev_loop.receive()) |event| {
-        switch (event) {
-            .counter => |_| count += 1,
+    while (ev_loop.receive()) |events| {
+        for (events) |event| {
+            switch (event) {
+                .counter => |_| count += 1,
+            }
         }
     }
 
@@ -249,16 +241,18 @@ test "multiple sources" {
     var got_alpha = false;
     var got_beta = false;
 
-    while (ev_loop.receive()) |event| {
-        switch (event) {
-            .alpha => |v| {
-                try std.testing.expectEqual(@as(u8, 'A'), v);
-                got_alpha = true;
-            },
-            .beta => |v| {
-                try std.testing.expectEqual(@as(u16, 1000), v);
-                got_beta = true;
-            },
+    while (ev_loop.receive()) |events| {
+        for (events) |event| {
+            switch (event) {
+                .alpha => |v| {
+                    try std.testing.expectEqual(@as(u8, 'A'), v);
+                    got_alpha = true;
+                },
+                .beta => |v| {
+                    try std.testing.expectEqual(@as(u16, 1000), v);
+                    got_beta = true;
+                },
+            }
         }
     }
 
