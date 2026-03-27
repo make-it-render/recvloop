@@ -1,6 +1,6 @@
 .{
-    .name = .loop,
-    .fingerprint = 0xa15f1dee1edcad55,
+    .name = .recvloop,
+    .fingerprint = 0x2a3080afb08f24b5,
     .version = "0.0.0",
     .dependencies = .{},
     .paths = .{

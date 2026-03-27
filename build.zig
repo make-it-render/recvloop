@@ -5,7 +5,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
 
     const loop = b.addModule(
-        "loop",
+        "recvloop",
         .{
             .root_source_file = b.path("src/root.zig"),
             .target = target,

@@ -1,4 +1,4 @@
-# mir-loop
+# recvloop
 
 Generic, comptime-based event loop for Zig.
 
@@ -17,7 +17,7 @@ Multiplexes events from multiple sources into a single stream using one thread p
 ### Install
 
 ```sh
-zig fetch --save git+https://github.com/make-it-render/mir-loop
+zig fetch --save git+https://github.com/make-it-render/recvloop
 ```
 
 ### build.zig
@@ -31,8 +31,6 @@ exe.root_module.addImport("loop", loop_dep.module("loop"));
 
 Event sources must implement `fn receive(self: *Self) !?Event` -- blocks until
 an event is available, returns `null` on shutdown.
-
-Based on [`mir-canvas/src/demo.zig`](https://github.com/make-it-render/mir-canvas/blob/main/src/demo.zig):
 
 ```zig
 const std = @import("std");
