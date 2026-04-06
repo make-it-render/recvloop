@@ -111,6 +111,8 @@ pub fn eventLoop(allocator: std.mem.Allocator, sources: anytype) !EventLoop(@Typ
 
 Field names from the tuple become tags in the generated event union. Each source must provide `fn receive(self: *Self) !?Event` where returning `null` signals shutdown.
 
+**Source lifecycle:** The event loop does not own its sources — the caller that creates each source is responsible for stopping it. Before calling `deinit()`, ensure every source's `stop()` has been called so its thread can return `null` and be joined. Failing to stop a source will cause `deinit()` to hang on `thread.join()`.
+
 ### `EventLoop(Sources)`
 
 The core type, parameterized by the sources struct.
