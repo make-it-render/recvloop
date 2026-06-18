@@ -2,6 +2,7 @@
     .name = .recvloop,
     .fingerprint = 0x2a3080afb08f24b5,
     .version = "0.0.0",
+    .minimum_zig_version = "0.16.0",
     .dependencies = .{},
     .paths = .{
         "build.zig",

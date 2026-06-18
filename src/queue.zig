@@ -11,20 +11,22 @@ pub fn ThreadSafeQueue(Type: type) type {
         len: usize = 0,
         capacity: usize,
         allocator: std.mem.Allocator,
-        mutex: std.Thread.Mutex = .{},
-        cond: std.Thread.Condition = .{},
+        io: std.Io,
+        mutex: std.Io.Mutex = .init,
+        cond: std.Io.Condition = .init,
         closed: bool = false,
 
         const Self = @This();
         const initial_capacity = 256;
 
-        pub fn init(allocator: std.mem.Allocator) !Self {
+        pub fn init(io: std.Io, allocator: std.mem.Allocator) !Self {
             const data = try allocator.alloc(?Type, initial_capacity);
             @memset(data, null);
             return .{
                 .data = data,
                 .capacity = initial_capacity,
                 .allocator = allocator,
+                .io = io,
             };
         }
 
@@ -33,8 +35,8 @@ pub fn ThreadSafeQueue(Type: type) type {
         }
 
         pub fn push(self: *Self, item: Type) void {
-            self.mutex.lock();
-            defer self.mutex.unlock();
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
 
             if (self.len == self.capacity) {
                 self.grow() catch {
@@ -47,13 +49,13 @@ pub fn ThreadSafeQueue(Type: type) type {
             self.data[tail] = item;
             self.len += 1;
 
-            self.cond.signal();
+            self.cond.signal(self.io);
         }
 
         /// Non-blocking pull. Returns null if empty.
         pub fn pull(self: *Self) ?Type {
-            self.mutex.lock();
-            defer self.mutex.unlock();
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
 
             return self.pullUnlocked();
         }
@@ -61,8 +63,8 @@ pub fn ThreadSafeQueue(Type: type) type {
         /// Pull up to `buf.len` items in one lock acquisition.
         /// Returns the number of items written to `buf`.
         pub fn pullBatch(self: *Self, buf: []Type) usize {
-            self.mutex.lock();
-            defer self.mutex.unlock();
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
 
             var count: usize = 0;
             while (count < buf.len) {
@@ -77,25 +79,25 @@ pub fn ThreadSafeQueue(Type: type) type {
         /// Blocking receive. Waits until an item is available or the queue is closed.
         /// Returns null when closed and empty (shutdown signal).
         pub fn receive(self: *Self) ?Type {
-            self.mutex.lock();
-            defer self.mutex.unlock();
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
 
             while (true) {
                 if (self.pullUnlocked()) |item| {
                     return item;
                 }
                 if (self.closed) return null;
-                self.cond.wait(&self.mutex);
+                self.cond.waitUncancelable(self.io, &self.mutex);
             }
         }
 
         /// Signal shutdown: wake all waiters so they can exit.
         pub fn close(self: *Self) void {
-            self.mutex.lock();
-            defer self.mutex.unlock();
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
 
             self.closed = true;
-            self.cond.broadcast();
+            self.cond.broadcast(self.io);
         }
 
         fn pullUnlocked(self: *Self) ?Type {
@@ -125,7 +127,7 @@ pub fn ThreadSafeQueue(Type: type) type {
 }
 
 test "basic push/pull" {
-    var q = try ThreadSafeQueue(u8).init(std.testing.allocator);
+    var q = try ThreadSafeQueue(u8).init(std.testing.io, std.testing.allocator);
     defer q.deinit();
     q.push(42);
     try std.testing.expectEqual(@as(u8, 42), q.pull().?);
@@ -133,15 +135,15 @@ test "basic push/pull" {
 }
 
 test "blocking receive" {
-    var q = try ThreadSafeQueue(u8).init(std.testing.allocator);
+    var q = try ThreadSafeQueue(u8).init(std.testing.io, std.testing.allocator);
     defer q.deinit();
 
     const t = try std.Thread.spawn(.{}, struct {
-        fn run(queue: *ThreadSafeQueue(u8)) void {
-            std.Thread.sleep(10 * std.time.ns_per_ms);
+        fn run(io: std.Io, queue: *ThreadSafeQueue(u8)) void {
+            std.Io.sleep(io, std.Io.Duration.fromMilliseconds(10), .awake) catch {};
             queue.push(99);
         }
-    }.run, .{&q});
+    }.run, .{ std.testing.io, &q });
 
     const val = q.receive();
     try std.testing.expectEqual(@as(u8, 99), val.?);
@@ -149,15 +151,15 @@ test "blocking receive" {
 }
 
 test "close unblocks receive" {
-    var q = try ThreadSafeQueue(u8).init(std.testing.allocator);
+    var q = try ThreadSafeQueue(u8).init(std.testing.io, std.testing.allocator);
     defer q.deinit();
 
     const t = try std.Thread.spawn(.{}, struct {
-        fn run(queue: *ThreadSafeQueue(u8)) void {
-            std.Thread.sleep(10 * std.time.ns_per_ms);
+        fn run(io: std.Io, queue: *ThreadSafeQueue(u8)) void {
+            std.Io.sleep(io, std.Io.Duration.fromMilliseconds(10), .awake) catch {};
             queue.close();
         }
-    }.run, .{&q});
+    }.run, .{ std.testing.io, &q });
 
     const val = q.receive();
     try std.testing.expect(val == null);
@@ -165,7 +167,7 @@ test "close unblocks receive" {
 }
 
 test "grows beyond initial capacity" {
-    var q = try ThreadSafeQueue(u8).init(std.testing.allocator);
+    var q = try ThreadSafeQueue(u8).init(std.testing.io, std.testing.allocator);
     defer q.deinit();
     for (0..512) |i| {
         q.push(@truncate(i));
@@ -177,7 +179,7 @@ test "grows beyond initial capacity" {
 }
 
 test "pullBatch" {
-    var q = try ThreadSafeQueue(u8).init(std.testing.allocator);
+    var q = try ThreadSafeQueue(u8).init(std.testing.io, std.testing.allocator);
     defer q.deinit();
     for (0..10) |i| {
         q.push(@truncate(i));
@@ -192,7 +194,7 @@ test "pullBatch" {
 }
 
 test "wraparound with grow" {
-    var q = try ThreadSafeQueue(u8).init(std.testing.allocator);
+    var q = try ThreadSafeQueue(u8).init(std.testing.io, std.testing.allocator);
     defer q.deinit();
     // Fill half, drain half, then overfill to trigger grow with wrapped head.
     for (0..128) |i| {

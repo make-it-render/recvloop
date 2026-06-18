@@ -8,60 +8,46 @@
 ///
 /// The Event type is inferred from the return type of `receive`.
 ///
-pub fn eventLoop(allocator: std.mem.Allocator, sources: anytype) !EventLoop(@TypeOf(sources)) {
-    return EventLoop(@TypeOf(sources)).init(allocator, sources);
+pub fn eventLoop(io: std.Io, allocator: std.mem.Allocator, sources: anytype) !EventLoop(@TypeOf(sources)) {
+    return EventLoop(@TypeOf(sources)).init(io, allocator, sources);
 }
 
 pub fn EventLoop(Sources: type) type {
     const source_fields = @typeInfo(Sources).@"struct".fields;
 
     // Build enum tag type
-    const TagEnum = @Type(.{
-        .@"enum" = .{
-            .tag_type = std.math.IntFittingRange(0, source_fields.len - 1),
-            .fields = comptime blk: {
-                var fields: [source_fields.len]std.builtin.Type.EnumField = undefined;
-                for (source_fields, 0..) |field, i| {
-                    fields[i] = .{
-                        .name = field.name,
-                        .value = i,
-                    };
-                }
-                break :blk &fields;
-            },
-            .decls = &.{},
-            .is_exhaustive = true,
-        },
-    });
+    const TagEnum = comptime blk: {
+        const Tag = std.math.IntFittingRange(0, source_fields.len - 1);
+        var field_names: [source_fields.len][:0]const u8 = undefined;
+        var field_values: [source_fields.len]Tag = undefined;
+        for (source_fields, 0..) |field, i| {
+            field_names[i] = field.name;
+            field_values[i] = @intCast(i);
+        }
+        break :blk @Enum(Tag, .exhaustive, &field_names, &field_values);
+    };
 
     // Build tagged union of all source events
-    const Event = @Type(.{
-        .@"union" = .{
-            .layout = .auto,
-            .tag_type = TagEnum,
-            .fields = comptime blk: {
-                var fields: [source_fields.len]std.builtin.Type.UnionField = undefined;
-                for (source_fields, 0..) |field, i| {
-                    const SourcePtr = field.type;
-                    const Source = @typeInfo(SourcePtr).pointer.child;
-                    const ReturnType = @typeInfo(@TypeOf(Source.receive)).@"fn".return_type.?;
-                    const MaybeErrorUnion = @typeInfo(ReturnType);
-                    const Optional = if (MaybeErrorUnion == .error_union)
-                        MaybeErrorUnion.error_union.payload
-                    else
-                        ReturnType;
-                    const SourceEvent = @typeInfo(Optional).optional.child;
-                    fields[i] = .{
-                        .name = field.name,
-                        .type = SourceEvent,
-                        .alignment = @alignOf(SourceEvent),
-                    };
-                }
-                break :blk &fields;
-            },
-            .decls = &.{},
-        },
-    });
+    const Event = comptime blk: {
+        var field_names: [source_fields.len][:0]const u8 = undefined;
+        var field_types: [source_fields.len]type = undefined;
+        var field_attrs: [source_fields.len]std.builtin.Type.UnionField.Attributes = undefined;
+        for (source_fields, 0..) |field, i| {
+            const SourcePtr = field.type;
+            const Source = @typeInfo(SourcePtr).pointer.child;
+            const ReturnType = @typeInfo(@TypeOf(Source.receive)).@"fn".return_type.?;
+            const MaybeErrorUnion = @typeInfo(ReturnType);
+            const Optional = if (MaybeErrorUnion == .error_union)
+                MaybeErrorUnion.error_union.payload
+            else
+                ReturnType;
+            const SourceEvent = @typeInfo(Optional).optional.child;
+            field_names[i] = field.name;
+            field_types[i] = SourceEvent;
+            field_attrs[i] = .{ .@"align" = @alignOf(SourceEvent) };
+        }
+        break :blk @Union(.auto, TagEnum, &field_names, &field_types, &field_attrs);
+    };
 
     return struct {
         sources: Sources,
@@ -75,10 +61,10 @@ pub fn EventLoop(Sources: type) type {
         /// The generated tagged union of all source events.
         pub const EventType = Event;
 
-        pub fn init(allocator: std.mem.Allocator, sources: Sources) !Self {
+        pub fn init(io: std.Io, allocator: std.mem.Allocator, sources: Sources) !Self {
             return .{
                 .sources = sources,
-                .queue = try ThreadSafeQueue(Event).init(allocator),
+                .queue = try ThreadSafeQueue(Event).init(io, allocator),
             };
         }
 
@@ -164,13 +150,14 @@ test "comptime union generation" {
 test "single source lifecycle" {
     const CountSource = struct {
         remaining: u32 = 3,
-        mutex: std.Thread.Mutex = .{},
+        mutex: std.Io.Mutex = .init,
+        io: std.Io,
 
         pub const Event = u32;
 
         pub fn receive(self: *@This()) !?Event {
-            self.mutex.lock();
-            defer self.mutex.unlock();
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
 
             if (self.remaining == 0) return null;
             self.remaining -= 1;
@@ -178,8 +165,8 @@ test "single source lifecycle" {
         }
     };
 
-    var src = CountSource{};
-    var ev_loop = try EventLoop(@TypeOf(.{ .counter = &src })).init(std.testing.allocator, .{ .counter = &src });
+    var src = CountSource{ .io = std.testing.io };
+    var ev_loop = try EventLoop(@TypeOf(.{ .counter = &src })).init(std.testing.io, std.testing.allocator, .{ .counter = &src });
     defer ev_loop.deinit();
     try ev_loop.start();
 
@@ -187,7 +174,7 @@ test "single source lifecycle" {
     while (ev_loop.receive()) |events| {
         for (events) |event| {
             switch (event) {
-                .counter => |_| count += 1,
+                .counter => count += 1,
             }
         }
     }
@@ -198,13 +185,14 @@ test "single source lifecycle" {
 test "multiple sources" {
     const AlphaSource = struct {
         sent: bool = false,
-        mutex: std.Thread.Mutex = .{},
+        mutex: std.Io.Mutex = .init,
+        io: std.Io,
 
         pub const Event = u8;
 
         pub fn receive(self: *@This()) !?Event {
-            self.mutex.lock();
-            defer self.mutex.unlock();
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
 
             if (self.sent) return null;
             self.sent = true;
@@ -214,13 +202,14 @@ test "multiple sources" {
 
     const BetaSource = struct {
         sent: bool = false,
-        mutex: std.Thread.Mutex = .{},
+        mutex: std.Io.Mutex = .init,
+        io: std.Io,
 
         pub const Event = u16;
 
         pub fn receive(self: *@This()) !?Event {
-            self.mutex.lock();
-            defer self.mutex.unlock();
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
 
             if (self.sent) return null;
             self.sent = true;
@@ -228,10 +217,10 @@ test "multiple sources" {
         }
     };
 
-    var a = AlphaSource{};
-    var b = BetaSource{};
+    var a = AlphaSource{ .io = std.testing.io };
+    var b = BetaSource{ .io = std.testing.io };
 
-    var ev_loop = try EventLoop(@TypeOf(.{ .alpha = &a, .beta = &b })).init(std.testing.allocator, .{
+    var ev_loop = try EventLoop(@TypeOf(.{ .alpha = &a, .beta = &b })).init(std.testing.io, std.testing.allocator, .{
         .alpha = &a,
         .beta = &b,
     });
