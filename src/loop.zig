@@ -1,16 +1,39 @@
-/// Comptime-generic event loop.
+/// Comptime-generic event loop, built on Zig 0.16's `std.Io` async model.
+///
+/// One concurrent task per source, fed into a shared queue that the consumer
+/// drains. Built from:
+///   - `std.Io.Group`    — one task per source, awaited/canceled as a unit
+///   - `std.Io.Queue`    — threadsafe, closable, cancelable, batch get/put
 ///
 /// `Sources` is the type of a struct whose fields are pointers to sources:
 ///   .{ .window = &window_source, .gamepad = &gamepad_source }
 ///
 /// Each source must provide:
-///   - `pub fn receive(self: *S) !?Event` — blocks until next event, null = shutdown
+///   - `pub fn receive(self: *S, io: std.Io) !?Event`
+///       blocks until the next event, null = source exhausted.
+///
+/// A source that does its blocking through `io` (sockets, sleeps, waits) makes
+/// `receive` a cancelation point, so `deinit` interrupts a source parked
+/// mid-read — no per-source stop flag needed.
 ///
 /// The Event type is inferred from the return type of `receive`.
 ///
 pub fn eventLoop(io: std.Io, allocator: std.mem.Allocator, sources: anytype) !EventLoop(@TypeOf(sources)) {
     return EventLoop(@TypeOf(sources)).init(io, allocator, sources);
 }
+
+/// A handle that makes a blocked `receiveUntil` return early. Obtained from
+/// `EventLoop.waker`; usable from any thread for as long as the loop lives.
+pub const Waker = struct {
+    io: std.Io,
+    ready: *std.Io.Event,
+
+    /// Interrupt the consumer's current or next `receiveUntil`, which then
+    /// returns an empty batch. A wake with nobody waiting is not lost.
+    pub fn wake(self: Waker) void {
+        self.ready.set(self.io);
+    }
+};
 
 pub fn EventLoop(Sources: type) type {
     const source_fields = @typeInfo(Sources).@"struct".fields;
@@ -50,89 +73,147 @@ pub fn EventLoop(Sources: type) type {
     };
 
     return struct {
+        io: std.Io,
         sources: Sources,
-        queue: ThreadSafeQueue(Event),
-        threads: [source_fields.len]?std.Thread = [_]?std.Thread{null} ** source_fields.len,
-        active_sources: std.atomic.Value(u32) = std.atomic.Value(u32).init(source_fields.len),
-        batch_buf: [256]Event = undefined,
+        allocator: std.mem.Allocator,
+        queue_buffer: []Event,
+        queue: std.Io.Queue(Event),
+        group: std.Io.Group = .init,
+        active_sources: std.atomic.Value(usize) = .init(source_fields.len),
+        batch_buf: [batch_capacity]Event = undefined,
+        /// Set after every put and by `Waker.wake`; `receiveUntil` waits on it.
+        ready: std.Io.Event = .unset,
 
         const Self = @This();
+        const queue_capacity = 256;
+        const batch_capacity = 256;
 
         /// The generated tagged union of all source events.
         pub const EventType = Event;
 
         pub fn init(io: std.Io, allocator: std.mem.Allocator, sources: Sources) !Self {
+            const buffer = try allocator.alloc(Event, queue_capacity);
             return .{
+                .io = io,
                 .sources = sources,
-                .queue = try ThreadSafeQueue(Event).init(io, allocator),
+                .allocator = allocator,
+                .queue_buffer = buffer,
+                .queue = .init(buffer),
             };
         }
 
-        /// Spawn one thread per source.
+        /// Spawn one concurrent task per source. Each source is guaranteed its
+        /// own unit of concurrency (`concurrent`, not `async`): a source runs an
+        /// indefinite loop, so it must not be allowed to run inline on the caller.
+        /// Returns `error.ConcurrencyUnavailable` if the `Io` backend can't provide
+        /// a task per source (e.g. single-threaded blocking IO).
         pub fn start(self: *Self) !void {
-            inline for (source_fields, 0..) |field, i| {
-                self.threads[i] = try std.Thread.spawn(
-                    .{},
-                    sourceThread(field.name),
-                    .{
-                        self,
-                        @field(self.sources, field.name),
-                    },
-                );
+            inline for (source_fields) |field| {
+                try self.group.concurrent(self.io, SourceTask(field.name, field.type).run, .{
+                    self,
+                    @field(self.sources, field.name),
+                });
             }
         }
 
-        /// Block until at least one event is available, then drain all queued events.
-        /// Returns null when all sources have shut down and the queue is drained.
+        /// Block until at least one event is available, then drain everything
+        /// queued in the same call. Returns null when all sources have shut down
+        /// and the queue is drained, or when the consuming task is canceled.
         pub fn receive(self: *Self) ?[]Event {
-            self.batch_buf[0] = self.queue.receive() orelse return null;
-            const rest = self.queue.pullBatch(self.batch_buf[1..]);
-            return self.batch_buf[0 .. 1 + rest];
+            // min=1: blocks for the first event, then greedily copies all that are
+            // immediately available (up to batch_capacity). Closed-and-empty or a
+            // cancelation request surfaces as an error → shutdown.
+            const n = self.queue.get(self.io, &self.batch_buf, 1) catch return null;
+            return self.batch_buf[0..n];
         }
 
-        /// Signal all sources to stop.
-        pub fn stop(self: *Self) void {
-            self.queue.close();
-        }
+        /// Like `receive`, but also returns — with an empty batch — once
+        /// `timeout` passes or `Waker.wake` is called. Null means shutdown.
+        pub fn receiveUntil(self: *Self, timeout: std.Io.Timeout) ?[]Event {
+            const deadline = timeout.toDeadline(self.io);
+            while (true) {
+                // Reset before draining: a put that lands after the drain sets
+                // `ready` again, so it cannot be missed.
+                self.ready.reset();
+                const queued = self.queue.get(self.io, &self.batch_buf, 0) catch return null;
+                if (queued > 0) return self.batch_buf[0..queued];
 
-        /// Join all threads and close the queue.
-        pub fn deinit(self: *Self) void {
-            self.queue.close();
-            for (&self.threads) |*maybe_thread| {
-                if (maybe_thread.*) |thread| {
-                    thread.join();
-                    maybe_thread.* = null;
-                }
+                self.ready.waitTimeout(self.io, deadline) catch |err| switch (err) {
+                    error.Canceled => return null,
+                    // Also a spurious wakeup; only a passed deadline ends the wait.
+                    error.Timeout => if (deadlinePassed(self.io, deadline)) return self.batch_buf[0..0] else continue,
+                };
+
+                // Set by a put (the drain finds it) or by a wake (it does not).
+                const arrived = self.queue.get(self.io, &self.batch_buf, 0) catch return null;
+                return self.batch_buf[0..arrived];
             }
-            self.queue.deinit();
         }
 
-        fn sourceThread(comptime field_name: []const u8) fn (*Self, anytype) void {
+        /// A handle that interrupts `receiveUntil` from another task or thread.
+        pub fn waker(self: *Self) Waker {
+            return .{ .io = self.io, .ready = &self.ready };
+        }
+
+        /// Graceful stop: close the queue. Sources observe `error.Closed` on their
+        /// next `putOne` and exit. Does not interrupt a source parked inside its
+        /// own `receive` — use `deinit` (which cancels) for that.
+        pub fn stop(self: *Self) void {
+            self.queue.close(self.io);
+        }
+
+        /// Request cancelation on every source task and block until they all
+        /// finish, then release resources. Cancelation propagates to each source
+        /// at its next cancelation point — including blocking IO performed through
+        /// `io` inside `receive`.
+        pub fn deinit(self: *Self) void {
+            self.group.cancel(self.io);
+            self.queue.close(self.io);
+            self.allocator.free(self.queue_buffer);
+        }
+
+        // Concrete per-source task type. `Group.concurrent` types its args via
+        // `ArgsTuple`, which rejects `anytype` params — so the source pointer type
+        // (`SourcePtr`) must be threaded in at comptime rather than left generic.
+        fn SourceTask(comptime field_name: []const u8, comptime SourcePtr: type) type {
             return struct {
-                fn run(self: *Self, source: anytype) void {
-                    while (source.receive() catch null) |event| {
-                        self.queue.push(@unionInit(Event, field_name, event));
+                fn run(self: *Self, source: SourcePtr) std.Io.Cancelable!void {
+                    // `receive` failing (including `error.Canceled`) ends the source.
+                    while (source.receive(self.io) catch null) |event| {
+                        // `putOne` is a cancelation point and blocks under backpressure
+                        // when the queue is full; `error.Closed`/`error.Canceled` end it.
+                        self.queue.putOne(self.io, @unionInit(Event, field_name, event)) catch break;
+                        self.ready.set(self.io);
                     }
-                    // Last source done → close queue to unblock receive
+                    // Last source to exit closes the queue so a blocked `receive` returns null.
                     if (self.active_sources.fetchSub(1, .seq_cst) == 1) {
-                        self.queue.close();
+                        self.queue.close(self.io);
+                        self.ready.set(self.io);
                     }
                 }
-            }.run;
+            };
         }
+    };
+}
+
+fn deadlinePassed(io: std.Io, deadline: std.Io.Timeout) bool {
+    return switch (deadline) {
+        .none => false,
+        .duration => unreachable, // `toDeadline` never yields a duration
+        .deadline => |timestamp| timestamp.durationFromNow(io).raw.nanoseconds <= 0,
     };
 }
 
 test "comptime union generation" {
     const SourceA = struct {
         pub const Event = enum { ping };
-        pub fn receive(_: *@This()) !?Event {
+        pub fn receive(_: *@This(), _: std.Io) !?Event {
             return null;
         }
     };
     const SourceB = struct {
         pub const Event = struct { value: u32 };
-        pub fn receive(_: *@This()) !?Event {
+        pub fn receive(_: *@This(), _: std.Io) !?Event {
             return null;
         }
     };
@@ -150,22 +231,18 @@ test "comptime union generation" {
 test "single source lifecycle" {
     const CountSource = struct {
         remaining: u32 = 3,
-        mutex: std.Io.Mutex = .init,
-        io: std.Io,
 
         pub const Event = u32;
 
-        pub fn receive(self: *@This()) !?Event {
-            self.mutex.lockUncancelable(self.io);
-            defer self.mutex.unlock(self.io);
-
+        // Source state is owned solely by its own task — no lock needed.
+        pub fn receive(self: *@This(), _: std.Io) !?Event {
             if (self.remaining == 0) return null;
             self.remaining -= 1;
             return self.remaining;
         }
     };
 
-    var src = CountSource{ .io = std.testing.io };
+    var src = CountSource{};
     var ev_loop = try EventLoop(@TypeOf(.{ .counter = &src })).init(std.testing.io, std.testing.allocator, .{ .counter = &src });
     defer ev_loop.deinit();
     try ev_loop.start();
@@ -185,40 +262,25 @@ test "single source lifecycle" {
 test "multiple sources" {
     const AlphaSource = struct {
         sent: bool = false,
-        mutex: std.Io.Mutex = .init,
-        io: std.Io,
-
         pub const Event = u8;
-
-        pub fn receive(self: *@This()) !?Event {
-            self.mutex.lockUncancelable(self.io);
-            defer self.mutex.unlock(self.io);
-
+        pub fn receive(self: *@This(), _: std.Io) !?Event {
             if (self.sent) return null;
             self.sent = true;
             return 'A';
         }
     };
-
     const BetaSource = struct {
         sent: bool = false,
-        mutex: std.Io.Mutex = .init,
-        io: std.Io,
-
         pub const Event = u16;
-
-        pub fn receive(self: *@This()) !?Event {
-            self.mutex.lockUncancelable(self.io);
-            defer self.mutex.unlock(self.io);
-
+        pub fn receive(self: *@This(), _: std.Io) !?Event {
             if (self.sent) return null;
             self.sent = true;
             return 1000;
         }
     };
 
-    var a = AlphaSource{ .io = std.testing.io };
-    var b = BetaSource{ .io = std.testing.io };
+    var a = AlphaSource{};
+    var b = BetaSource{};
 
     var ev_loop = try EventLoop(@TypeOf(.{ .alpha = &a, .beta = &b })).init(std.testing.io, std.testing.allocator, .{
         .alpha = &a,
@@ -249,5 +311,104 @@ test "multiple sources" {
     try std.testing.expect(got_beta);
 }
 
+test "cancellation interrupts a source blocked in IO" {
+    // A source parked inside its own blocking call. The block goes through
+    // `io.sleep`, so it is a cancelation point and `deinit` tears it down
+    // promptly instead of hanging until the sleep elapses.
+    const BlockingSource = struct {
+        fired: bool = false,
+
+        pub const Event = u8;
+
+        pub fn receive(self: *@This(), io: std.Io) !?Event {
+            if (!self.fired) {
+                self.fired = true;
+                return 'X';
+            }
+            // Block "forever". Cancelation makes this return error.Canceled.
+            try io.sleep(std.Io.Duration.fromSeconds(3600), .awake);
+            return null;
+        }
+    };
+
+    var src = BlockingSource{};
+    var ev_loop = try EventLoop(@TypeOf(.{ .blocker = &src })).init(std.testing.io, std.testing.allocator, .{ .blocker = &src });
+    try ev_loop.start();
+
+    // Consume the one real event, then tear down while the source is parked in sleep.
+    const first = ev_loop.receive().?;
+    try std.testing.expectEqual(@as(u8, 'X'), first[0].blocker);
+
+    // Would hang for an hour if cancelation didn't interrupt the sleep.
+    ev_loop.deinit();
+}
+
+// A source that never produces: `receiveUntil` can only return by timeout or wake.
+const SilentSource = struct {
+    pub const Event = u8;
+    pub fn receive(_: *@This(), io: std.Io) !?Event {
+        try io.sleep(std.Io.Duration.fromSeconds(3600), .awake);
+        return null;
+    }
+};
+
+test "receiveUntil returns an empty batch when the timeout passes" {
+    var src = SilentSource{};
+    var ev_loop = try EventLoop(@TypeOf(.{ .silent = &src })).init(std.testing.io, std.testing.allocator, .{ .silent = &src });
+    defer ev_loop.deinit();
+    try ev_loop.start();
+
+    const started = std.Io.Clock.now(.awake, std.testing.io);
+    const batch = ev_loop.receiveUntil(.{ .duration = .{ .raw = .fromMilliseconds(20), .clock = .awake } }).?;
+    const elapsed = started.durationTo(std.Io.Clock.now(.awake, std.testing.io)).nanoseconds;
+    try std.testing.expectEqual(@as(usize, 0), batch.len);
+    try std.testing.expect(elapsed >= 20 * std.time.ns_per_ms);
+    try std.testing.expect(elapsed < 2 * std.time.ns_per_s);
+}
+
+test "a wake from another task interrupts receiveUntil" {
+    var src = SilentSource{};
+    var ev_loop = try EventLoop(@TypeOf(.{ .silent = &src })).init(std.testing.io, std.testing.allocator, .{ .silent = &src });
+    defer ev_loop.deinit();
+    try ev_loop.start();
+
+    const Waking = struct {
+        fn run(io: std.Io, waker: Waker) void {
+            io.sleep(std.Io.Duration.fromMilliseconds(10), .awake) catch return;
+            waker.wake();
+        }
+    };
+    var group: std.Io.Group = .init;
+    try group.concurrent(std.testing.io, Waking.run, .{ std.testing.io, ev_loop.waker() });
+    defer group.cancel(std.testing.io);
+
+    const started = std.Io.Clock.now(.awake, std.testing.io);
+    const batch = ev_loop.receiveUntil(.{ .duration = .{ .raw = .fromSeconds(30), .clock = .awake } }).?;
+    const elapsed = started.durationTo(std.Io.Clock.now(.awake, std.testing.io)).nanoseconds;
+    try std.testing.expectEqual(@as(usize, 0), batch.len);
+    try std.testing.expect(elapsed < 5 * std.time.ns_per_s);
+}
+
+test "receiveUntil hands over queued events and then the shutdown" {
+    const CountSource = struct {
+        remaining: u32 = 2,
+        pub const Event = u32;
+        pub fn receive(self: *@This(), _: std.Io) !?Event {
+            if (self.remaining == 0) return null;
+            self.remaining -= 1;
+            return self.remaining;
+        }
+    };
+    var src = CountSource{};
+    var ev_loop = try EventLoop(@TypeOf(.{ .counter = &src })).init(std.testing.io, std.testing.allocator, .{ .counter = &src });
+    defer ev_loop.deinit();
+    try ev_loop.start();
+
+    var count: usize = 0;
+    while (ev_loop.receiveUntil(.{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } })) |batch| {
+        count += batch.len;
+    }
+    try std.testing.expectEqual(@as(usize, 2), count);
+}
+
 const std = @import("std");
-const ThreadSafeQueue = @import("queue.zig").ThreadSafeQueue;
